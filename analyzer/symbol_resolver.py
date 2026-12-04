@@ -14,11 +14,8 @@ class SymbolResolver:
     def __init__(self, sources: dict[str, str], analyses: dict[str, ModuleAnalysis]):
         self.sources = sources
         self.analyses = analyses
-
-        self.module_names = {analysis.module_name for analysis in analyses.values()}
-
+        self.module_names = self._discover_modules()
         self.bindings: dict[str, dict[str, ImportBinding]] = {}
-
         self._collect_imports()
 
     @staticmethod
@@ -89,7 +86,7 @@ class SymbolResolver:
             return self.resolve_name(module_name, expression.id, masked_names)
 
         if isinstance(expression, ast.Attribute):
-            return self.resolve_attribute(module_name, expression)
+            return self._resolve_attribute(module_name, expression)
 
         return None
 
@@ -182,3 +179,25 @@ class SymbolResolver:
 
     def resolve_call_site(self, module_name: str, call_site: CallSite) -> str | None:
         return self.resolve(module_name, call_site.callee)
+
+    def _discover_modules(self) -> set[str]:
+        modules = {analysis.module_name for analysis in self.analyses.values()}
+
+        for path in self.sources:
+            normalized_path = path.replace("\\", "/")
+
+            if normalized_path.endswith(".py"):
+                normalized_path = normalized_path.removesuffix(".py")
+
+            parts = normalized_path.split("/")
+
+            if parts[-1] == "__init__":
+                parts = parts[:-1]
+
+            for index in range(1, len(parts) + 1):
+                package_name = ".".join(parts[:index])
+
+                if package_name:
+                    modules.add(package_name)
+
+        return modules
