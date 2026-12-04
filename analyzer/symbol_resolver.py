@@ -1,7 +1,6 @@
 import ast
 from dataclasses import dataclass
-
-from analyzer.module_analyzer import ModuleAnalysis
+from analyzer.module_analyzer import ModuleAnalysis, CallSite
 
 
 @dataclass(frozen=True)
@@ -12,43 +11,18 @@ class ImportBinding:
 
 
 class SymbolResolver:
-
-    def __init__(
-        self,
-        sources: dict[str, str],
-        analyses: dict[str, ModuleAnalysis],
-    ):
+    def __init__(self, sources: dict[str, str], analyses: dict[str, ModuleAnalysis]):
         self.sources = sources
         self.analyses = analyses
 
-        self.module_names = {
-            analysis.module_name
-            for analysis in analyses.values()
-        }
+        self.module_names = {analysis.module_name for analysis in analyses.values()}
 
-        self.module_trees: dict[str, ast.Module] = {}
-        self.bindings: dict[
-            str,
-            dict[str, ImportBinding]
-        ] = {}
+        self.bindings: dict[str, dict[str, ImportBinding]] = {}
 
-        self.callables = {
-            name
-            for analysis in analyses.values()
-            for name in analysis.callables
-        }
-
-        self.classes = {
-            name
-            for analysis in analyses.values()
-            for name in analysis.classes
-        }
-
-        self._parse_modules()
         self._collect_imports()
 
     @staticmethod
-    def module_name_from_path(path: str) -> str:
+    def _module_name_from_path(path: str) -> str:
         path = path.replace("\\", "/")
 
         if path.endswith(".py"):
@@ -61,156 +35,65 @@ class SymbolResolver:
 
         return path.replace("/", ".")
 
-    def _parse_modules(self) -> None:
+    def _collect_imports(self) -> None:
         for path, source in self.sources.items():
-            module_name = self.module_name_from_path(path)
+            module_name = self._module_name_from_path(path)
 
             try:
-                self.module_trees[module_name] = ast.parse(source)
+                tree = ast.parse(source)
             except SyntaxError:
                 continue
 
-    def _package_of(self, module_name: str) -> str:
-        """
-        Return the package containing a module.
-        """
-
-        if module_name in self.module_trees:
-            # Package __init__.py is represented by its package name.
-            path_matches = [
-                path
-                for path in self.sources
-                if self.module_name_from_path(path) == module_name
-            ]
-
-            if any(path.endswith("__init__.py") for path in path_matches):
-                return module_name
-
-        if "." not in module_name:
-            return ""
-
-        return module_name.rsplit(".", 1)[0]
-
-    def _resolve_relative_module(
-        self,
-        current_module: str,
-        level: int,
-        imported_module: str | None,
-    ) -> str | None:
-
-        package = self._package_of(current_module)
-
-        if level <= 0:
-            return imported_module
-
-        parts = package.split(".") if package else []
-
-        # level=1 means current package.
-        remove_count = level - 1
-
-        if remove_count > len(parts):
-            return None
-
-        if remove_count:
-            parts = parts[:-remove_count]
-
-        if imported_module:
-            parts.extend(imported_module.split("."))
-
-        return ".".join(parts)
-
-    def _collect_imports(self) -> None:
-        for module_name, tree in self.module_trees.items():
             module_bindings = self.bindings.setdefault(
                 module_name,
                 {},
             )
 
-            # Only module-level imports are collected here.
-            for node in tree.body:
+            for node in ast.walk(tree):
 
                 if isinstance(node, ast.Import):
-                    self._handle_import(
-                        module_name,
-                        module_bindings,
-                        node,
-                    )
+                    for alias in node.names:
+                        if alias.asname:
+                            local_name = alias.asname
+                            imported_module = alias.name
+                        else:
+                            local_name = alias.name.split(".")[0]
+                            imported_module = local_name
+
+                        if imported_module in self.module_names:
+                            module_bindings[local_name] = ImportBinding(
+                                local_name=local_name,
+                                module_name=imported_module,
+                            )
 
                 elif isinstance(node, ast.ImportFrom):
-                    self._handle_import_from(
-                        module_name,
-                        module_bindings,
-                        node,
-                    )
+                    if node.level != 0 or node.module is None:
+                        continue
 
-    def _handle_import(
-        self,
-        current_module: str,
-        bindings: dict[str, ImportBinding],
-        node: ast.Import,
-    ) -> None:
+                    imported_module = node.module
 
-        for alias in node.names:
-            if alias.asname:
-                local_name = alias.asname
-                imported_module = alias.name
-            else:
-                local_name = alias.name.split(".")[0]
-                imported_module = local_name
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
 
-            if imported_module not in self.module_names:
-                continue
+                        local_name = alias.asname or alias.name
 
-            bindings[local_name] = ImportBinding(
-                local_name=local_name,
-                module_name=imported_module,
-            )
+                        module_bindings[local_name] = ImportBinding(
+                            local_name=local_name,
+                            module_name=imported_module,
+                            imported_name=alias.name,
+                        )
 
-    def _handle_import_from(
-        self,
-        current_module: str,
-        bindings: dict[str, ImportBinding],
-        node: ast.ImportFrom,
-    ) -> None:
+    def resolve(self, module_name: str, expression: ast.expr, masked_names: frozenset[str] = frozenset()) -> str | None:
+        if isinstance(expression, ast.Name):
+            return self.resolve_name(module_name, expression.id, masked_names)
 
-        imported_module = self._resolve_relative_module(
-            current_module=current_module,
-            level=node.level,
-            imported_module=node.module,
-        )
+        if isinstance(expression, ast.Attribute):
+            return self.resolve_attribute(module_name, expression)
 
-        if imported_module is None:
-            return
+        return None
 
-        for alias in node.names:
-            if alias.name == "*":
-                continue
-
-            local_name = alias.asname or alias.name
-
-            bindings[local_name] = ImportBinding(
-                local_name=local_name,
-                module_name=imported_module,
-                imported_name=alias.name,
-            )
-
-    def _is_callable(self, qualified_name: str) -> bool:
-        return qualified_name in self.callables
-
-    def _is_module(self, module_name: str) -> bool:
-        return module_name in self.module_names
-
-    def _resolve_export(
-        self,
-        module_name: str,
-        name: str,
-        visited: set[tuple[str, str]] | None = None,
-    ) -> str | None:
-        """
-        Resolve an exported name through direct definitions
-        and transitive re-exports.
-        """
-
+    def _resolve_export(self, module_name: str, name: str, visited: set[tuple[str, str]] | None = None) -> str | None:
         if visited is None:
             visited = set()
 
@@ -221,26 +104,19 @@ class SymbolResolver:
 
         visited.add(key)
 
-        # A directly defined callable has priority.
         direct_target = f"{module_name}.{name}"
 
         if self._is_callable(direct_target):
             return direct_target
 
-        # Follow an explicit import/re-export.
         binding = self.bindings.get(module_name, {}).get(name)
 
         if binding is not None:
             if binding.imported_name is not None:
-                return self._resolve_export(
-                    binding.module_name,
-                    binding.imported_name,
-                    visited,
-                )
+                return self._resolve_export(binding.module_name, binding.imported_name, visited)
 
             return None
 
-        # If the name refers to a submodule, resolve it as a module.
         submodule = f"{module_name}.{name}"
 
         if self._is_module(submodule):
@@ -248,20 +124,15 @@ class SymbolResolver:
 
         return None
 
-    def resolve_name(
-        self,
-        module_name: str,
-        name: str,
-    ) -> str | None:
+    def resolve_name(self, module_name: str, name: str, masked_names: frozenset[str] = frozenset()) -> str | None:
+        if name in masked_names:
+            return None
 
         binding = self.bindings.get(module_name, {}).get(name)
 
         if binding is not None:
             if binding.imported_name is not None:
-                return self._resolve_export(
-                    binding.module_name,
-                    binding.imported_name,
-                )
+                return self._resolve_export(binding.module_name, binding.imported_name)
 
             return binding.module_name
 
@@ -272,12 +143,7 @@ class SymbolResolver:
 
         return None
 
-    def resolve_attribute(
-        self,
-        module_name: str,
-        expression: ast.Attribute,
-    ) -> str | None:
-
+    def _resolve_attribute(self, module_name: str, expression: ast.Attribute) -> str | None:
         parts = []
         current = expression
 
@@ -292,50 +158,27 @@ class SymbolResolver:
         parts.reverse()
 
         root_name = parts[0]
-
-        binding = self.bindings.get(
-            module_name,
-            {},
-        ).get(root_name)
+        binding = self.bindings.get(module_name, {}).get(root_name)
 
         if binding is None:
             return None
 
-        if binding.imported_name is not None:
+        if binding.imported_name:
             return None
 
-        target_module = binding.module_name
+        target = ".".join([binding.module_name] + parts[1:])
 
-        for part in parts[1:-1]:
-            target_module = f"{target_module}.{part}"
-
-            if not self._is_module(target_module):
-                return None
-
-        if not parts[1:]:
-            return None
-
-        return self._resolve_export(
-            target_module,
-            parts[-1],
-        )
-
-    def resolve(
-        self,
-        module_name: str,
-        expression: ast.expr,
-    ) -> str | None:
-
-        if isinstance(expression, ast.Name):
-            return self.resolve_name(
-                module_name,
-                expression.id,
-            )
-
-        if isinstance(expression, ast.Attribute):
-            return self.resolve_attribute(
-                module_name,
-                expression,
-            )
+        if self._is_callable(target):
+            return target
 
         return None
+
+    def _is_callable(self, qualified_name: str) -> bool:
+        for analysis in self.analyses.values():
+            if qualified_name in analysis.callables:
+                return True
+
+        return False
+
+    def resolve_call_site(self, module_name: str, call_site: CallSite) -> str | None:
+        return self.resolve(module_name, call_site.callee)
